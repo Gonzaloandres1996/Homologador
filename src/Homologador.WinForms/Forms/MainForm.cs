@@ -17,7 +17,7 @@ public partial class MainForm : Form
     private readonly bool _isAdmin;
     private readonly CultureInfo _cultureCl = new("es-CL");
 
-    private readonly ExternalQueryExecutor _queryExecutor = new();
+    private readonly IExternalQueryExecutor _queryExecutor = new CompositeQueryExecutor();
     private readonly TransformationEngine _transformationEngine = new();
     private readonly FileGeneratorService _fileGenerator = new();
     private readonly SqlConnectionTester _connectionTester = new();
@@ -368,17 +368,28 @@ public partial class MainForm : Form
             }
             catch (Exception sqlEx)
             {
+                var isRestApi = ctx.Query.CommandType == RestApiQueryExecutor.RestApiCommandType ||
+                                ctx.DataSource.AuthType == RestApiQueryExecutor.HttpBasicAuthType;
+                var connectionContext = isRestApi
+                    ? $"No se pudo conectar a la API externa '{ctx.DataSource.Server}'."
+                    : $"No se pudo conectar al servidor del packing externo '{ctx.DataSource.Server}' (verifique VPN activa).";
+                var dialogTitle = isRestApi
+                    ? "Sin Conexión API — Simulación Disponible"
+                    : "Sin Conexión VPN — Simulación Disponible";
+
                 var ask = MessageBox.Show(
-                    $"No se pudo conectar al servidor del packing externo '{ctx.DataSource.Server}' (verifique VPN activa).\n\n" +
+                    $"{connectionContext}\n\n" +
                     $"Detalle: {sqlEx.Message}\n\n" +
                     $"¿Desea simular 3 lotes para validar el pipeline ({ctx.Rules.Count} columnas)? Se mostrarán como 'Pendiente', sin habilitar Generar ni registrar en GRM PROD.",
-                    "Sin Conexión VPN — Simulación Disponible",
+                    dialogTitle,
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Question);
 
                 if (ask != DialogResult.Yes)
                 {
-                    _lblStatusText.Text = "Operación cancelada (sin conexión VPN).";
+                    _lblStatusText.Text = isRestApi
+                        ? "Operación cancelada (sin conexión a la API)."
+                        : "Operación cancelada (sin conexión VPN).";
                     return;
                 }
 

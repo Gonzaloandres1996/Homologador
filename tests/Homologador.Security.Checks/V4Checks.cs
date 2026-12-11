@@ -96,7 +96,7 @@ internal static class V4Checks
             Assert(config.QueryParameters.Count == 7 && config.QueryParameters.Single(p => p.Id == 99).DefaultValue is null);
             return Task.CompletedTask;
         });
-        foreach (var (reportId, process) in new[] { (1, 2), (2, 1), (3, 3) })
+        foreach (var (reportId, process, pipelineId) in new[] { (1, 2, 1), (2, 1, 3), (3, 3, 2) })
             await Check($"report {reportId} builds the existing connection/query DTO through process {process}", async () =>
             {
                 var cipher = Cipher(); var response = Scope(Fixture(cipher), process);
@@ -106,9 +106,9 @@ internal static class V4Checks
                     Assert(request.RequestUri!.Authority == new Uri(AzureApiHost.GrmCalidadBaseUrl).Authority);
                     return request.RequestUri.PathAndQuery switch
                     {
-                        var path when path == $"/api/conversor/configuracion?tipoProceso={process}" =>
+                        var path when path == $"/api/conversor/configuracion?tipoProceso={process}&incluirMultiReporte=true" =>
                             new(HttpStatusCode.OK) { Content = JsonContent.Create(response) },
-                        var path when path == $"/api/conversor/reglas?tipoProceso={process}" =>
+                        var path when path == $"/api/conversor/reglas?tipoProceso={process}&mappingPipelineId={pipelineId}" =>
                             new(HttpStatusCode.OK) { Content = JsonContent.Create(Rules(process)) },
                         _ => throw new Exception("Unexpected GRM route")
                     };
@@ -141,7 +141,7 @@ internal static class V4Checks
             var response = fixture with { Configuraciones = rows };
             var mock = new MockHandler(request => request.RequestUri!.AbsolutePath == "/api/conversor/configuracion"
                 ? new(HttpStatusCode.OK) { Content = JsonContent.Create(response) }
-                : new(HttpStatusCode.OK) { Content = JsonContent.Create(Rules(int.Parse(request.RequestUri.Query[^1..]))) });
+                : new(HttpStatusCode.OK) { Content = JsonContent.Create(Rules(QueryInt(request.RequestUri, "tipoProceso")!.Value)) });
             using var http = new HttpClient(mock) { BaseAddress = new(AzureApiHost.GrmCalidadBaseUrl) };
             var reader = new GrmRuleReader(http);
             var menu = await reader.GetReportSummariesV4Async("Bearer token");
@@ -225,7 +225,7 @@ internal static class V4Checks
                     mode is "timeout" or "offline" ? 503 : 502);
                 Assert(mock.Calls == 1 && error.InnerException is null && !error.ToString().Contains(FakePassword));
             });
-        await Check("missing JWT, unknown report and invalid process do not send requests", async () =>
+        await Check("missing JWT, invalid report ID and invalid process do not send requests", async () =>
         {
             var mock = new MockHandler(_ => throw new Exception("Unexpected HTTP call"));
             using var http = new HttpClient(mock) { BaseAddress = new(AzureApiHost.GrmCalidadBaseUrl) };
@@ -233,8 +233,9 @@ internal static class V4Checks
             await Failure(() => reader.GetConfigurationV4Async(""), 401);
             await Failure(() => reader.GetRulesAsync(99, "", default), 401);
             await Failure(() => reader.GetExecutionContextV4Async(99, "", Cipher()), 401);
-            await Failure(() => reader.GetExecutionContextV4Async(99, "Bearer token", Cipher()), 404);
+            await Failure(() => reader.GetExecutionContextV4Async(0, "Bearer token", Cipher()), 404);
             await Failure(() => reader.GetConfigurationV4Async("Bearer token", 4), 400);
+            await Failure(() => reader.GetRulesAsync(1, 0, "Bearer token", default), 400);
             Assert(mock.Calls == 0);
         });
         await Check("decryption errors and DTO diagnostics never expose secrets", async () =>
@@ -293,15 +294,17 @@ internal static class V4Checks
             var reports = Value(await h.Reports().GetMyReports(default));
             Assert(reports.Select(r => r.Id).SequenceEqual([1, 2, 3]));
             Assert(reports.Select(r => r.TargetArea).SequenceEqual(["Calidad", "Recepción", "Producción"]));
-            Assert(h.Paths.SequenceEqual(["/api/conversor/configuracion",
-                "/api/conversor/reglas?tipoProceso=2", "/api/conversor/reglas?tipoProceso=1",
-                "/api/conversor/reglas?tipoProceso=3"]));
+            Assert(h.Paths.SequenceEqual(["/api/conversor/configuracion?incluirMultiReporte=true",
+                "/api/conversor/reglas?tipoProceso=2&mappingPipelineId=1",
+                "/api/conversor/reglas?tipoProceso=1&mappingPipelineId=3",
+                "/api/conversor/reglas?tipoProceso=3&mappingPipelineId=2"]));
         });
         await Check("profile permissions filter reports before requesting any unauthorized rules", async () =>
         {
             using var h = new ActiveFlow(areas: ["Calidad"]);
             Assert(Value(await h.Reports().GetMyReports(default)).Single().Id == 1);
-            Assert(h.Paths.SequenceEqual(["/api/conversor/configuracion", "/api/conversor/reglas?tipoProceso=2"]));
+            Assert(h.Paths.SequenceEqual(["/api/conversor/configuracion?incluirMultiReporte=true",
+                "/api/conversor/reglas?tipoProceso=2&mappingPipelineId=1"]));
             using var partial = new ActiveFlow(areas: ["Calidad"], configuration: Scope(Fixture(Cipher()), 2));
             Assert(Value(await partial.Reports().GetMyReports(default)).Single().Id == 1);
         });
@@ -310,15 +313,16 @@ internal static class V4Checks
             using var h = new ActiveFlow(areas: []);
             Assert(Value(await h.Reports().GetMyReports(default)).Count == 0 && h.Paths.Count == 0);
         });
-        foreach (var (reportId, process) in new[] { (1, 2), (2, 1), (3, 3) })
+        foreach (var (reportId, process, pipelineId) in new[] { (1, 2, 1), (2, 1, 3), (3, 3, 2) })
             await Check($"active controller executes report {reportId} with process {process} and existing DTOs", async () =>
             {
                 using var h = new ActiveFlow();
                 var context = Value(await h.Reports().GetExecutionContext(reportId, default));
                 Assert(context.Report.Id == reportId && context.DataSource.DecryptedUsername == FakeUser
                     && context.DataSource.DecryptedPassword == FakePassword && context.DataSource.ConnectionTimeout == 15);
-                Assert(h.Paths.SequenceEqual([$"/api/conversor/configuracion?tipoProceso={process}",
-                    $"/api/conversor/reglas?tipoProceso={process}"]));
+                Assert(h.Paths.SequenceEqual([
+                    $"/api/conversor/configuracion?tipoProceso={process}&incluirMultiReporte=true",
+                    $"/api/conversor/reglas?tipoProceso={process}&mappingPipelineId={pipelineId}"]));
                 if (reportId == 1)
                     Assert(context.Query.Parameters.Count == 3 && context.Query.Parameters[1].DefaultValue == "CZ");
             });
@@ -429,8 +433,80 @@ internal static class V4Checks
                 [new Dictionary<string, object?> { ["Especie"] = "Cereza" }]);
             Assert((string?)transformed.Rows.Single()["ESPECIE"] == "CEREZAS");
             Assert(new TransformationEngine().Transform(loaded.Rules, loaded.Lookups, []).Rows.Count == 0);
-            Assert(h.Paths.SequenceEqual(["/api/conversor/configuracion?tipoProceso=1",
-                "/api/conversor/reglas?tipoProceso=1", "/api/conversor/equivalencias"]));
+            Assert(h.Paths.SequenceEqual(["/api/conversor/configuracion?tipoProceso=1&incluirMultiReporte=true",
+                "/api/conversor/reglas?tipoProceso=1&mappingPipelineId=3", "/api/conversor/equivalencias"]));
+        });
+        await Check("multi-report GRM configuration maps C&L Fruit REST reports 4 and 5 alongside Andinexia", () =>
+        {
+            var cipher = Cipher();
+            var multi = MultiReportFixture(cipher);
+            var config = GrmConfigurationMapper.Map(multi);
+            Assert(config.Reports.Select(r => r.Id).SequenceEqual([1, 2, 3, 4, 5]));
+            Assert(config.QueryDefinitions.Select(q => q.Id).SequenceEqual([1, 2, 3, 4, 5]));
+            Assert(config.QueryParameters.Count == 12);
+            Assert(config.DataSources.Select(s => s.Id).SequenceEqual([1, 2]));
+            var adminSources = GrmConfigurationMapper.ToAdminDataSources(config);
+            var adminQueries = GrmConfigurationMapper.ToAdminQueries(config);
+            Assert(adminSources.Single(s => s.Id == 2).AuthMode == "HTTP Basic Auth");
+            Assert(adminQueries.Single(q => q.Id == 4).CommandTypeText == "REST API");
+            Assert(adminQueries.Single(q => q.Id == 5).CommandTypeText == "REST API");
+            var serialized = JsonSerializer.Serialize(new { adminSources, adminQueries });
+            Assert(!serialized.Contains(FakeUser) && !serialized.Contains(FakePassword)
+                && !serialized.Contains("Encrypted", StringComparison.Ordinal));
+            return Task.CompletedTask;
+        });
+        await Check("multi-report Recepción profile receives both Andinexia (2) and C&L Fruit (4) with isolated pipelines", async () =>
+        {
+            var cipher = Cipher();
+            using var h = new ActiveFlow(areas: ["Recepción"], configuration: MultiReportFixture(cipher));
+            var menu = Value(await h.Reports().GetMyReports(default));
+            Assert(menu.Select(r => r.Id).SequenceEqual([2, 4]));
+            Assert(h.Paths.SequenceEqual([
+                "/api/conversor/configuracion?incluirMultiReporte=true",
+                "/api/conversor/reglas?tipoProceso=1&mappingPipelineId=3",
+                "/api/conversor/reglas?tipoProceso=1&mappingPipelineId=4"]));
+            var ctx4 = Value(await h.Reports().GetExecutionContext(4, default));
+            Assert(ctx4.Report.Id == 4 && ctx4.DataSource.Id == 2 && ctx4.DataSource.AuthType == 2
+                && ctx4.DataSource.DecryptedUsername == FakeUser && ctx4.DataSource.DecryptedPassword == FakePassword
+                && ctx4.Query.CommandType == 2 && ctx4.Query.CommandText == "RecepcionesMP"
+                && ctx4.Query.Parameters.Count == 3);
+            Assert((await h.Reports().GetExecutionContext(5, default)).Result is ForbidResult);
+        });
+        await Check("multi-report Producción REST report 5 executes and rejects missing AuthType=2 credentials", async () =>
+        {
+            var cipher = Cipher();
+            using var h = new ActiveFlow(areas: ["Producción"], configuration: MultiReportFixture(cipher));
+            var ctx5 = Value(await h.Reports().GetExecutionContext(5, default));
+            Assert(ctx5.Report.Id == 5 && ctx5.DataSource.Id == 2 && ctx5.DataSource.AuthType == 2
+                && ctx5.Query.CommandType == 2 && ctx5.Query.CommandText == "ProcesoPallets");
+            Assert(h.Paths.SequenceEqual([
+                "/api/conversor/configuracion?incluirMultiReporte=true",
+                "/api/conversor/reglas?tipoProceso=3&mappingPipelineId=5"]));
+            var missingCreds = Change(MultiReportFixture(cipher), "DataSources", 2,
+                r => r with { CfgPasswordEncrypted = null });
+            using var broken = new ActiveFlow(areas: ["Producción"], configuration: missingCreds);
+            Assert(Status(await broken.Reports().GetExecutionContext(5, default)) == 502);
+        });
+        await Check("dynamic future report ID 6 works from GRM without changing ReportProcessMap", async () =>
+        {
+            var cipher = Cipher();
+            var baseMulti = MultiReportFixture(cipher);
+            var extraRows = baseMulti.Configuraciones!.Concat([
+                new GrmConfigurationRow
+                {
+                    IdAplicacion = 2, IdEquivalencia = 996, CfgTipo = "Reports", CfgIdOrigen = 6,
+                    CfgCodigo = "0006", CfgName = "Recepciones Nuevo Packing", CfgTargetArea = "Recepción",
+                    CfgQueryDefinitionId = 4, CfgMappingPipelineId = 6, CfgOutputFormat = "Excel",
+                    CfgOutputSheetName = "RECEPCION", CfgOutputFilePattern = "Nuevo_{yyyyMMdd}.xlsx",
+                    CfgIsActive = true, CfgCreatedAt = Created
+                }
+            ]).ToArray();
+            using var h = new ActiveFlow(areas: ["Recepción"], configuration: baseMulti with { Configuraciones = extraRows });
+            var menu = Value(await h.Reports().GetMyReports(default));
+            Assert(menu.Select(r => r.Id).SequenceEqual([2, 4, 6]));
+            var ctx6 = Value(await h.Reports().GetExecutionContext(6, default));
+            Assert(ctx6.Report.Id == 6 && ctx6.Query.Id == 4 && ctx6.DataSource.Id == 2);
+            Assert(h.Paths.Last() == "/api/conversor/reglas?tipoProceso=1&mappingPipelineId=6");
         });
         foreach (var mode in new[] { "current", "old-config", "missing-config", "old-auth", "offline" })
             await Check($"startup health {mode} never reuses a local database configuration API", async () =>
@@ -482,9 +558,8 @@ internal static class V4Checks
             options.Get(nameof(GrmRuleReader)).HttpMessageHandlerBuilderActions.Add(builder =>
                 builder.PrimaryHandler = new MockHandler(request =>
                 {
-                    var process = request.RequestUri!.Query.Length == 0 ? (int?)null
-                        : int.Parse(request.RequestUri.Query.Split('=')[1]);
-                    return request.RequestUri.AbsolutePath switch
+                    var process = QueryInt(request.RequestUri!, "tipoProceso");
+                    return request.RequestUri!.AbsolutePath switch
                     {
                         "/api/conversor/configuracion" => new(HttpStatusCode.OK)
                         { Content = JsonContent.Create(process.HasValue ? Scope(fixture, process.Value) : fixture) },
@@ -572,7 +647,7 @@ internal static class V4Checks
                     return new(HttpStatusCode.OK) { Content = JsonContent.Create(new GrmEquivalenceRow[]
                     { new(2,"Cereza","CEREZAS"),new(2,"Ciruela","CIRUELAS"),new(3,"no","No Cumple"),
                         new(3,"si","Cumple"),new(4,"no","Cumple"),new(4,"si","No Cumple"),new(5,"Si","Hidrocooler") }) };
-                var process = request.RequestUri.Query.Length == 0 ? (int?)null : int.Parse(request.RequestUri.Query.Split('=')[1]);
+                var process = QueryInt(request.RequestUri, "tipoProceso");
                 if (path == "/api/conversor/configuracion")
                     return new(configurationStatus) { Content = JsonContent.Create(process.HasValue ? Scope(configuration, process.Value) : configuration) };
                 if (path == "/api/conversor/reglas")
@@ -625,15 +700,53 @@ internal static class V4Checks
             Row("DataSources",1,"DAIA Producción",913) with { CfgCodigo="0001",CfgServer="192.168.3.17",CfgDatabase="daia",CfgAuthType=1,CfgConnectionTimeout=15,CfgIsActive=true,CfgCreatedAt=Created,CfgUpdatedAt=Updated,CfgUsernameEncrypted=cipher.Encrypt(FakeUser),CfgPasswordEncrypted=cipher.Encrypt(FakePassword) }
         ]);
     }
+    private static int? QueryInt(Uri uri, string key)
+    {
+        var query = uri.Query.TrimStart('?');
+        if (string.IsNullOrEmpty(query)) return null;
+        foreach (var part in query.Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var kv = part.Split('=', 2);
+            if (kv.Length == 2 && string.Equals(kv[0], key, StringComparison.OrdinalIgnoreCase)
+                && int.TryParse(kv[1], out var parsed))
+                return parsed;
+        }
+        return null;
+    }
+
+    private static GrmConfigurationResponse MultiReportFixture(EncryptionService cipher)
+    {
+        var baseFixture = Fixture(cipher);
+        GrmConfigurationRow Row(string type, int id, string name, int identity) => new()
+        { IdAplicacion = 2, IdEquivalencia = identity, CfgTipo = type, CfgIdOrigen = id, CfgName = name };
+        return new([1, 2, 3], [
+            .. baseFixture.Configuraciones!,
+            Row("DataSources", 2, "API C&L Fruit (DDC)", 920) with { CfgCodigo = "0002", CfgServer = "https://api-servicios.cylfruit.cl/consulta", CfgDatabase = "DDC", CfgAuthType = 2, CfgConnectionTimeout = 30, CfgIsActive = true, CfgCreatedAt = Created, CfgUsernameEncrypted = cipher.Encrypt(FakeUser), CfgPasswordEncrypted = cipher.Encrypt(FakePassword) },
+            Row("QueryDefinitions", 4, "Recepciones Materia Prima (C&L Fruit API)", 921) with { CfgCodigo = "0004", CfgDataSourceId = 2, CfgCommandType = 2, CfgCommandText = "RecepcionesMP", CfgDescription = "Extracción REST API RecepcionesMP", CfgIsActive = true, CfgCreatedAt = Created },
+            Row("QueryDefinitions", 5, "Procesos Pallets (C&L Fruit API)", 922) with { CfgCodigo = "0005", CfgDataSourceId = 2, CfgCommandType = 2, CfgCommandText = "ProcesoPallets", CfgDescription = "Extracción REST API ProcesoPallets", CfgIsActive = true, CfgCreatedAt = Created },
+            Row("QueryParameters", 7, "Formato", 923) with { CfgQueryDefinitionId = 4, CfgSortOrder = 0, CfgSqlType = "nvarchar", CfgDefaultValue = "data" },
+            Row("QueryParameters", 8, "Limite", 924) with { CfgQueryDefinitionId = 4, CfgSortOrder = 1, CfgSqlType = "int", CfgDefaultValue = "50000" },
+            Row("QueryParameters", 9, "UserAgent", 925) with { CfgQueryDefinitionId = 4, CfgSortOrder = 2, CfgSqlType = "nvarchar", CfgDefaultValue = "Homologador-DDC/1.0" },
+            Row("QueryParameters", 10, "Formato", 926) with { CfgQueryDefinitionId = 5, CfgSortOrder = 0, CfgSqlType = "nvarchar", CfgDefaultValue = "data" },
+            Row("QueryParameters", 11, "Limite", 927) with { CfgQueryDefinitionId = 5, CfgSortOrder = 1, CfgSqlType = "int", CfgDefaultValue = "50000" },
+            Row("QueryParameters", 12, "UserAgent", 928) with { CfgQueryDefinitionId = 5, CfgSortOrder = 2, CfgSqlType = "nvarchar", CfgDefaultValue = "Homologador-DDC/1.0" },
+            Row("Reports", 4, "Recepciones Carozos (C&L Fruit)", 929) with { CfgCodigo = "0004", CfgDescription = "Carga Masiva SAP Recepción MP desde API C&L Fruit", CfgTargetArea = "Recepción", CfgQueryDefinitionId = 4, CfgMappingPipelineId = 4, CfgOutputFormat = "Excel", CfgOutputSheetName = "RECEPCION", CfgOutputFilePattern = "SAP_RECEPCION_CYL_{yyyyMMdd_HHmmss}.xlsx", CfgIsActive = true, CfgCreatedAt = Created },
+            Row("Reports", 5, "Procesos Carozos (C&L Fruit)", 930) with { CfgCodigo = "0005", CfgDescription = "Carga Masiva SAP Producción desde API C&L Fruit", CfgTargetArea = "Producción", CfgQueryDefinitionId = 5, CfgMappingPipelineId = 5, CfgOutputFormat = "Excel", CfgOutputSheetName = "PRODUCCION", CfgOutputFilePattern = "Proceso_CYL_{yyyyMMdd_HHmmss}.xlsx", CfgIsActive = true, CfgCreatedAt = Created }
+        ]);
+    }
+
     private static GrmConfigurationResponse Scope(GrmConfigurationResponse response, int process)
     {
-        var reportId = ReportProcessMap.All.Single(p => p.TipoProceso == process).ReportId;
+        var area = ReportProcessMap.AreaForProcess(process);
         var rows = response.Configuraciones!;
-        var report = rows.Single(r => r.CfgTipo == "Reports" && r.CfgIdOrigen == reportId);
-        var query = rows.Single(r => r.CfgTipo == "QueryDefinitions" && r.CfgIdOrigen == report.CfgQueryDefinitionId);
-        return new([process], rows.Where(r => ReferenceEquals(r, report) || ReferenceEquals(r, query)
-            || (r.CfgTipo == "QueryParameters" && r.CfgQueryDefinitionId == query.CfgIdOrigen)
-            || (r.CfgTipo == "DataSources" && r.CfgIdOrigen == query.CfgDataSourceId)).ToArray());
+        var reports = rows.Where(r => r.CfgTipo == "Reports" && r.CfgTargetArea == area).ToArray();
+        var queryIds = reports.Select(r => r.CfgQueryDefinitionId).ToHashSet();
+        var queries = rows.Where(r => r.CfgTipo == "QueryDefinitions" && queryIds.Contains(r.CfgIdOrigen)).ToArray();
+        var sourceIds = queries.Select(q => q.CfgDataSourceId).ToHashSet();
+        return new([process], rows.Where(r =>
+            reports.Contains(r) || queries.Contains(r)
+            || (r.CfgTipo == "QueryParameters" && queryIds.Contains(r.CfgQueryDefinitionId))
+            || (r.CfgTipo == "DataSources" && sourceIds.Contains(r.CfgIdOrigen))).ToArray());
     }
     private static GrmRulesResponse Rules(int process, bool homologation = false) => new(process,
         [new GrmRuleRow { IdEquivalencia = 9900+process, IdAplicacion=2, TipoProceso=process,

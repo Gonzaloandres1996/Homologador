@@ -44,10 +44,13 @@ public static class GrmConfigurationMapper
                         || row.CfgMappingPipelineId is not > 0 || row.CfgOutputFormat is null
                         || row.CfgOutputFilePattern is null || row.CfgIsActive is null
                         || row.CfgCreatedAt is null) throw Invalid();
-                    var process = ReportProcessMap.ForReport(id);
-                    if (!response.TiposProceso.Contains(process.TipoProceso)
-                        || row.CfgMappingPipelineId != process.MappingPipelineId
-                        || Area(process.TipoProceso) != row.CfgTargetArea) throw Invalid();
+                    int tipoProceso;
+                    try { tipoProceso = ReportProcessMap.ProcessForArea(row.CfgTargetArea); }
+                    catch (InvalidOperationException) { throw Invalid(); }
+                    if (!response.TiposProceso.Contains(tipoProceso)) throw Invalid();
+                    if (ReportProcessMap.TryForReport(id, out var known)
+                        && (row.CfgMappingPipelineId != known.MappingPipelineId || tipoProceso != known.TipoProceso))
+                        throw Invalid();
                     reports.Add(new Report
                     {
                         Id = id, Codigo = row.CfgCodigo!, Name = row.CfgName,
@@ -102,9 +105,11 @@ public static class GrmConfigurationMapper
             }
         }
 
-        var expectedReports = ReportProcessMap.All.Where(p => response.TiposProceso.Contains(p.TipoProceso))
-            .Select(p => p.ReportId).Order().ToArray();
-        if (!reports.Select(r => r.Id).Order().SequenceEqual(expectedReports)) throw Invalid();
+        var reportProcesses = reports.Select(r => ReportProcessMap.ProcessForArea(r.TargetArea))
+            .Distinct().Order().ToArray();
+        if (!reportProcesses.SequenceEqual(response.TiposProceso.Order())
+            || reports.Select(r => r.MappingPipelineId).Distinct().Count() != reports.Count)
+            throw Invalid();
         var queryMap = queries.ToDictionary(q => q.Id);
         var sourceMap = sources.ToDictionary(s => s.Id);
         foreach (var report in reports)
@@ -132,10 +137,12 @@ public static class GrmConfigurationMapper
 
     public static ReportSummaryDto ToReportSummary(Report report, int ruleCount, bool administrative = false)
     {
-        var process = ReportProcessMap.ForReport(report.Id);
+        var hasKnown = ReportProcessMap.TryForReport(report.Id, out var process);
+        var pipelineCode = hasKnown ? process.Codigo : report.MappingPipelineId.ToString("0000");
+        var pipelineName = hasKnown ? process.Name : report.Name;
         return new(report.Id, report.Codigo, report.Name, report.Description, report.TargetArea,
             administrative ? $"[{report.QueryDefinition.Codigo}] {report.QueryDefinition.Name}" : report.QueryDefinition.Name,
-            administrative ? $"[{process.Codigo}] {process.Name}" : process.Name,
+            administrative ? $"[{pipelineCode}] {pipelineName}" : pipelineName,
             ruleCount, report.OutputFormat, report.OutputSheetName, report.OutputFilePattern);
     }
 
@@ -148,7 +155,8 @@ public static class GrmConfigurationMapper
         {
             username = string.IsNullOrEmpty(source.UsernameEncrypted) ? null : encryption.Decrypt(source.UsernameEncrypted);
             password = string.IsNullOrEmpty(source.PasswordEncrypted) ? null : encryption.Decrypt(source.PasswordEncrypted);
-            if (source.AuthType == 1 && (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(password)))
+            if (source.AuthType is 1 or RestApiQueryExecutor.HttpBasicAuthType
+                && (string.IsNullOrEmpty(username) || string.IsNullOrEmpty(password)))
                 throw new InvalidOperationException();
         }
         catch
@@ -169,21 +177,28 @@ public static class GrmConfigurationMapper
 
     public static IReadOnlyList<AdminQueryDto> ToAdminQueries(GrmConfigurationSet configuration) =>
         configuration.QueryDefinitions.Select(q => new AdminQueryDto(q.Id, q.Codigo, q.Name,
-            q.DataSource.Codigo, q.DataSource.Name, q.CommandType == 1 ? "StoredProcedure" : "View / SELECT",
+            q.DataSource.Codigo, q.DataSource.Name,
+            q.CommandType switch
+            {
+                1 => "StoredProcedure",
+                RestApiQueryExecutor.RestApiCommandType => "REST API",
+                _ => "View / SELECT"
+            },
             q.CommandText, q.Parameters.Count, q.Parameters.OrderBy(p => p.SortOrder).Select(ToParameter).ToArray())).ToArray();
 
     public static IReadOnlyList<AdminDataSourceDto> ToAdminDataSources(GrmConfigurationSet configuration) =>
         configuration.DataSources.Select(s => new AdminDataSourceDto(s.Id, s.Codigo, s.Name,
-            s.Server, s.Database, s.AuthType == 1 ? "SQL Authentication" : "Windows Integrated",
+            s.Server, s.Database,
+            s.AuthType switch
+            {
+                1 => "SQL Authentication",
+                RestApiQueryExecutor.HttpBasicAuthType => "HTTP Basic Auth",
+                _ => "Windows Integrated"
+            },
             s.ConnectionTimeout, s.IsActive)).ToArray();
 
     private static QueryParamDto ToParameter(QueryParameter p) =>
         new(p.Id, p.SortOrder, p.Name, p.SqlType, p.DefaultValue, p.Description);
-
-    private static string Area(int process) => process switch
-    {
-        1 => "Recepción", 2 => "Calidad", 3 => "Producción", _ => throw Invalid()
-    };
 
     private static void ValidateShape(GrmConfigurationRow r)
     {

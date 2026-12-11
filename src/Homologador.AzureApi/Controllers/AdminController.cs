@@ -126,7 +126,7 @@ public class AdminController : ControllerBase
             IReadOnlyList<PipelineRuleDto> rules;
             try
             {
-                rules = await _grmRules.GetRulesAsync(process.ReportId,
+                rules = await _grmRules.GetRulesAsync(process.TipoProceso, process.MappingPipelineId,
                     HttpContext.Request.Headers.Authorization.ToString(), ct);
             }
             catch (GrmRuleFetchException ex)

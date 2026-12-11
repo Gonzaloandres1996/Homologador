@@ -3,7 +3,7 @@ using Homologador.Core.DTOs;
 
 namespace Homologador.Core.Services;
 
-// GET /api/conversor/reglas?tipoProceso={tipoProceso}
+// GET /api/conversor/reglas?tipoProceso={tipoProceso}&mappingPipelineId={mappingPipelineId}
 public sealed record GrmRulesResponse(int? TipoProceso, IReadOnlyList<GrmRuleRow>? Reglas);
 
 public sealed record GrmRuleRow
@@ -34,7 +34,8 @@ public static class GrmRuleMapper
 {
     public static ExecutionContextDto WithRules(ExecutionContextDto context, GrmRulesResponse response)
     {
-        var rules = MapRules(context.Report.Id, response);
+        var tipoProceso = ReportProcessMap.ProcessForArea(context.Report.TargetArea);
+        var rules = MapRulesForProcess(tipoProceso, response);
         return context with
         {
             Report = context.Report with { RuleCount = rules.Count },
@@ -43,10 +44,12 @@ public static class GrmRuleMapper
         };
     }
 
-    public static IReadOnlyList<PipelineRuleDto> MapRules(int reportId, GrmRulesResponse response)
+    public static IReadOnlyList<PipelineRuleDto> MapRules(int reportId, GrmRulesResponse response) =>
+        MapRulesForProcess(ReportProcessMap.ForReport(reportId).TipoProceso, response);
+
+    public static IReadOnlyList<PipelineRuleDto> MapRulesForProcess(int tipoProceso, GrmRulesResponse response)
     {
-        var process = ReportProcessMap.ForReport(reportId);
-        if (response.TipoProceso != process.TipoProceso || response.Reglas is null
+        if (tipoProceso is < 1 or > 3 || response.TipoProceso != tipoProceso || response.Reglas is null
             || response.Reglas.Count == 0)
             throw new InvalidOperationException("GRM devolvio reglas incompletas o de otro proceso.");
 
@@ -58,7 +61,7 @@ public static class GrmRuleMapper
             if (row is null || row.IdEquivalencia is not > 0 || !ids.Add(row.IdEquivalencia.Value)
                 || row.IdAplicacion != 2 || row.IdParametro is not null
                 || row.Parametro is not null || row.Valor is not null
-                || row.TipoProceso != process.TipoProceso || row.Valor2 is null
+                || row.TipoProceso != tipoProceso || row.Valor2 is null
                 || !targets.Add(row.Valor2) || string.IsNullOrWhiteSpace(row.Valor3))
                 throw new InvalidOperationException("GRM devolvio una regla V3 invalida.");
 

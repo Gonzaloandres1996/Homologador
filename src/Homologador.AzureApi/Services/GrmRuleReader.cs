@@ -15,16 +15,28 @@ public sealed class GrmRuleFetchException(int statusCode, string message, Except
 
 public sealed class GrmRuleReader(HttpClient http)
 {
-    public async Task<IReadOnlyList<PipelineRuleDto>> GetRulesAsync(
+    public Task<IReadOnlyList<PipelineRuleDto>> GetRulesAsync(
         int reportId, string authorization, CancellationToken ct)
     {
-        var header = Authorization(authorization);
+        Authorization(authorization);
         var process = ReportProcessMap.ForReport(reportId);
+        return GetRulesAsync(process.TipoProceso, process.MappingPipelineId, authorization, ct);
+    }
+
+    public async Task<IReadOnlyList<PipelineRuleDto>> GetRulesAsync(
+        int tipoProceso, int mappingPipelineId, string authorization, CancellationToken ct)
+    {
+        var header = Authorization(authorization);
+        if (tipoProceso is < 1 or > 3)
+            throw new GrmRuleFetchException(400, "TipoProceso V3 debe ser 1, 2 o 3.");
+        if (mappingPipelineId <= 0)
+            throw new GrmRuleFetchException(400, "MappingPipelineId debe ser mayor que cero.");
         var body = await ReadAsync<GrmRulesResponse>(
-            $"api/conversor/reglas?tipoProceso={process.TipoProceso}", header, "reglas V3", ct, true);
+            $"api/conversor/reglas?tipoProceso={tipoProceso}&mappingPipelineId={mappingPipelineId}",
+            header, "reglas V3", ct, true);
         try
         {
-            return GrmRuleMapper.MapRules(reportId, body);
+            return GrmRuleMapper.MapRulesForProcess(tipoProceso, body);
         }
         catch (InvalidOperationException ex)
         {
@@ -32,15 +44,16 @@ public sealed class GrmRuleReader(HttpClient http)
         }
     }
 
-    // Configuration uses the published GRM V4 contract; never fall back to local SQL.
+    // Configuration uses the published GRM V4 multi-report contract; never fall back to local SQL.
     public async Task<GrmConfigurationSet> GetConfigurationV4Async(
         string authorization, int? tipoProceso = null, CancellationToken ct = default)
     {
         var header = Authorization(authorization);
         if (tipoProceso.HasValue && tipoProceso is < 1 or > 3)
             throw new GrmRuleFetchException(400, "TipoProceso V4 debe ser 1, 2 o 3.");
-        var path = "api/conversor/configuracion"
-            + (tipoProceso.HasValue ? $"?tipoProceso={tipoProceso.Value}" : "");
+        var path = tipoProceso.HasValue
+            ? $"api/conversor/configuracion?tipoProceso={tipoProceso.Value}&incluirMultiReporte=true"
+            : "api/conversor/configuracion?incluirMultiReporte=true";
         var body = await ReadAsync<GrmConfigurationResponse>(path, header, "configuraciones V4", ct);
         try
         {
@@ -57,14 +70,16 @@ public sealed class GrmRuleReader(HttpClient http)
         IReadOnlyCollection<string>? allowedAreas = null)
     {
         Authorization(authorization);
-        ReportProcess process;
-        try { process = ReportProcessMap.ForReport(reportId); }
-        catch (InvalidOperationException) { throw new GrmRuleFetchException(404, "Reporte no encontrado."); }
-        var configuration = await GetConfigurationV4Async(authorization, process.TipoProceso, ct);
-        var report = configuration.Reports.Single(r => r.Id == reportId);
+        if (reportId <= 0)
+            throw new GrmRuleFetchException(404, "Reporte no encontrado.");
+        int? scopedProcess = ReportProcessMap.TryForReport(reportId, out var known) ? known.TipoProceso : null;
+        var configuration = await GetConfigurationV4Async(authorization, scopedProcess, ct);
+        var report = configuration.Reports.SingleOrDefault(r => r.Id == reportId)
+            ?? throw new GrmRuleFetchException(404, "Reporte no encontrado.");
         if (!report.IsActive || (allowedAreas is not null && !allowedAreas.Contains(report.TargetArea)))
             throw new GrmRuleFetchException(403, "Reporte no disponible.");
-        var rules = await GetRulesAsync(reportId, authorization, ct);
+        var tipoProceso = ReportProcessMap.ProcessForArea(report.TargetArea);
+        var rules = await GetRulesAsync(tipoProceso, report.MappingPipelineId, authorization, ct);
         try
         {
             // V2 lookups are still completed by HomologadorApiClient exactly as today.
@@ -85,7 +100,8 @@ public sealed class GrmRuleReader(HttpClient http)
         foreach (var report in configuration.Reports.Where(r => (administrative || r.IsActive)
             && (allowedAreas is null || allowedAreas.Contains(r.TargetArea))))
         {
-            var rules = await GetRulesAsync(report.Id, authorization, ct);
+            var tipoProceso = ReportProcessMap.ProcessForArea(report.TargetArea);
+            var rules = await GetRulesAsync(tipoProceso, report.MappingPipelineId, authorization, ct);
             result.Add(GrmConfigurationMapper.ToReportSummary(report, rules.Count, administrative));
         }
         return result;

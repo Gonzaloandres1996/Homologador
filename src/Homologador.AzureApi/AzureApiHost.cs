@@ -34,7 +34,7 @@ public static class AzureApiHost
         builder.Services.AddDbContext<AzureDbContext>(opt => opt.UseSqlServer(azureConnStr));
         builder.Services.AddSingleton<IEncryptionService>(_ => new EncryptionService(encKey));
         builder.Services.AddSingleton<ISqlConnectionTester, SqlConnectionTester>();
-        builder.Services.AddSingleton<IExternalQueryExecutor, ExternalQueryExecutor>();
+        builder.Services.AddSingleton<IExternalQueryExecutor, CompositeQueryExecutor>();
         builder.Services.AddSingleton<ITransformationEngine, TransformationEngine>();
         builder.Services.AddSingleton<IFileGeneratorService, FileGeneratorService>();
         builder.Services.AddHttpClient<GrmProfileAccess>(client =>

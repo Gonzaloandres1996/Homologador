@@ -493,7 +493,8 @@ await Check("Real pipeline controller uses the V2 GRM host and forwards the inco
                 == configured.BaseAddress!.GetLeftPart(UriPartial.Authority)
             && request.RequestUri.AbsolutePath == "/api/conversor/reglas"
             && request.Headers.Authorization?.ToString() == "Bearer incoming-jwt");
-        var process = int.Parse(request.RequestUri!.Query[^1..]);
+        var process = int.Parse(request.RequestUri!.Query.TrimStart('?').Split('&')
+            .Single(p => p.StartsWith("tipoProceso=")).Split('=')[1]);
         requested.Add(process);
         return new(HttpStatusCode.OK)
         {
@@ -571,7 +572,7 @@ await Check("GRM reader accepts changed rule count without a fixed limit", async
 {
     var mock = new MockHandler(request =>
     {
-        Assert(request.RequestUri!.PathAndQuery == "/api/conversor/reglas?tipoProceso=2");
+        Assert(request.RequestUri!.PathAndQuery == "/api/conversor/reglas?tipoProceso=2&mappingPipelineId=1");
         var rows = GrmRuleRows(2);
         rows.Add(rows[0] with { IdEquivalencia = 9999, Valor1 = "81", Valor2 = "C81" });
         return new(HttpStatusCode.OK) { Content = JsonContent.Create(new GrmRulesResponse(2, rows)) };
@@ -648,8 +649,9 @@ foreach (var (reportId, tipoProceso, count) in new[]
         }
         var (client, local, grm) = await EquivalenceClient(EquivalenceContext(reportId, []), request =>
         {
+            var expectedPipeline = ReportProcessMap.ForReport(reportId).MappingPipelineId;
             Assert(request.RequestUri!.AbsolutePath == "/api/conversor/reglas"
-                && request.RequestUri.Query == $"?tipoProceso={tipoProceso}"
+                && request.RequestUri.Query == $"?tipoProceso={tipoProceso}&mappingPipelineId={expectedPipeline}"
                 && request.Headers.Authorization?.Scheme == "Bearer"
                 && !string.IsNullOrWhiteSpace(request.Headers.Authorization.Parameter));
             return new(HttpStatusCode.OK)

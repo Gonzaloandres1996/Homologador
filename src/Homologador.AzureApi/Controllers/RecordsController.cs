@@ -15,12 +15,13 @@ public class RecordsController(GrmRuleReader grmRules, GrmProfileAccess access) 
 {
     private async Task<Report> GetReport(int reportId, CancellationToken ct)
     {
-        ReportProcess process;
-        try { process = ReportProcessMap.ForReport(reportId); }
-        catch (InvalidOperationException) { throw new GrmRuleFetchException(404, "Reporte no encontrado."); }
+        if (reportId <= 0)
+            throw new GrmRuleFetchException(404, "Reporte no encontrado.");
+        int? scopedProcess = ReportProcessMap.TryForReport(reportId, out var known) ? known.TipoProceso : null;
         var configuration = await grmRules.GetConfigurationV4Async(
-            Request.Headers.Authorization.ToString(), process.TipoProceso, ct);
-        return configuration.Reports.Single(r => r.Id == reportId);
+            Request.Headers.Authorization.ToString(), scopedProcess, ct);
+        return configuration.Reports.SingleOrDefault(r => r.Id == reportId)
+            ?? throw new GrmRuleFetchException(404, "Reporte no encontrado.");
     }
 
     [HttpPost("mark-generated")]
