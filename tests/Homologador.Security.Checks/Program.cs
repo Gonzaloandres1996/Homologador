@@ -428,6 +428,33 @@ await Check("Normalized duplicate blocks context", async () =>
     using (client)
         await MustThrowAsync(() => client.GetExecutionContextAsync(2));
 });
+await Check("Dynamic GRM lookup groups beyond idParametro 6 work without code changes", () =>
+{
+    var extended = equivalenceRows
+        .Append(new GrmEquivalenceRow(1, "Conexion Andinexia", "Predeterminado"))
+        .Append(new GrmEquivalenceRow(7, "GIANT PEARL", "VAR_001"))
+        .Append(new GrmEquivalenceRow(10, "BVG BINS VENTILADO GRANEL", "EP30"))
+        .ToList();
+
+    var allLookups = GrmEquivalenceMapper.ToLookupTables(extended);
+    Assert(allLookups.Select(l => l.Id).SequenceEqual([1, 2, 3, 4, 6, 9]));
+    Assert(allLookups.Single(l => l.Id == 6).Name == "Equivalencia 7");
+    Assert(allLookups.Single(l => l.Id == 9).Name == "Equivalencia 10");
+
+    var context = EquivalenceContext(2, [6, 9]);
+    var mapped = GrmEquivalenceMapper.WithLookups(context, extended);
+    var result = new TransformationEngine().Transform(mapped.Rules, mapped.Lookups,
+        [new Dictionary<string, object?> { ["S6"] = " giant pearl ", ["S9"] = "BVG BINS VENTILADO GRANEL" }]);
+    Assert((string?)result.Rows.Single()["C6"] == "VAR_001");
+    Assert((string?)result.Rows.Single()["C9"] == "EP30");
+    Assert(result.WarningCount == 0);
+
+    MustReject(() => GrmEquivalenceMapper.ToLookupTables(extended, [0]));
+    MustReject(() => GrmEquivalenceMapper.ToLookupTables(extended, [7]));
+    var dupDynamic = extended.Append(new GrmEquivalenceRow(7, " giant pearl ", "VAR_DUP")).ToList();
+    MustReject(() => GrmEquivalenceMapper.ToLookupTables(dupDynamic, [6]));
+    return Task.CompletedTask;
+});
 await Check("Equivalences and persistence share Azure host, client and JWT", async () =>
 {
     var requests = new List<(HttpMethod Method, Uri Url, string? Token)>();

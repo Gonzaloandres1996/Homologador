@@ -6,16 +6,20 @@ public sealed record GrmEquivalenceRow(int IdParametro, string Parametro, string
 
 public static class GrmEquivalenceMapper
 {
-    private static readonly (int LookupId, int ParameterId, string Name)[] Groups =
-    [
-        (1, 2, "Especies"),
-        (2, 3, "Esponjas"),
-        (3, 4, "Polvo Tierra"),
-        (4, 5, "Tratamiento"),
-        (5, 6, "Nota Pedicelo")
-    ];
+    private static readonly Dictionary<int, string> KnownGroupNames = new()
+    {
+        [1] = "Especies",
+        [2] = "Esponjas",
+        [3] = "Polvo Tierra",
+        [4] = "Tratamiento",
+        [5] = "Nota Pedicelo"
+    };
 
     private static readonly int[] DefaultRequiredLookupIds = [1, 2, 3, 4];
+
+    public static int ParameterIdForLookup(int lookupId) => lookupId > 0
+        ? lookupId + 1
+        : throw new InvalidOperationException($"Lookup {lookupId} no es valido.");
 
     public static ExecutionContextDto WithLookups(
         ExecutionContextDto context, IReadOnlyList<GrmEquivalenceRow> equivalences)
@@ -28,21 +32,25 @@ public static class GrmEquivalenceMapper
     public static IReadOnlyList<LookupTableDto> ToLookupTables(
         IReadOnlyList<GrmEquivalenceRow> equivalences, IReadOnlyList<int>? required = null)
     {
-        required ??= Groups
-            .Where(g => DefaultRequiredLookupIds.Contains(g.LookupId)
-                || equivalences.Any(row => row.IdParametro == g.ParameterId))
-            .Select(g => g.LookupId)
+        required ??= DefaultRequiredLookupIds
+            .Concat(equivalences
+                .Where(row => row.IdParametro >= 2)
+                .Select(row => row.IdParametro - 1))
+            .Distinct()
+            .OrderBy(id => id)
             .ToArray();
         var lookups = new List<LookupTableDto>();
         foreach (var lookupId in required)
         {
-            var group = Groups.FirstOrDefault(item => item.LookupId == lookupId);
-            if (group.LookupId == 0)
-                throw new InvalidOperationException($"Lookup {lookupId} no tiene correspondencia GRM.");
+            var parameterId = ParameterIdForLookup(lookupId);
+            var groupName = KnownGroupNames.TryGetValue(lookupId, out var known)
+                ? known
+                : $"Equivalencia {parameterId}";
 
-            var rows = equivalences.Where(row => row.IdParametro == group.ParameterId).ToArray();
+            var rows = equivalences.Where(row => row.IdParametro == parameterId).ToArray();
             if (rows.Length == 0)
-                throw new InvalidOperationException($"GRM no devolvio el grupo requerido {group.Name}.");
+                throw new InvalidOperationException(
+                    $"GRM no devolvio el grupo requerido {groupName} (idParametro={parameterId}).");
 
             var keys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var entries = new List<LookupEntryDto>(rows.Length);
@@ -51,10 +59,10 @@ public static class GrmEquivalenceMapper
                 if (string.IsNullOrWhiteSpace(row.Parametro)
                     || string.IsNullOrWhiteSpace(row.Valor)
                     || !keys.Add(row.Parametro.Trim()))
-                    throw new InvalidOperationException($"GRM devolvio equivalencias invalidas para {group.Name}.");
+                    throw new InvalidOperationException($"GRM devolvio equivalencias invalidas para {groupName}.");
                 entries.Add(new LookupEntryDto(entries.Count + 1, row.Parametro, row.Valor, null));
             }
-            lookups.Add(new LookupTableDto(lookupId, group.Name, group.Name, null, entries));
+            lookups.Add(new LookupTableDto(lookupId, groupName, groupName, null, entries));
         }
         return lookups;
     }
