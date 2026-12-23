@@ -29,6 +29,7 @@ public partial class MainForm : Form
     // Registros en memoria para la pantalla de ejecución
     private readonly List<PendingRecordItem> _pendingRecords = [];
     private bool _grmPersistenceKnown;
+    private bool _persistenceNeedsRevalidation;
     private bool _hasSimulatedPending;
     private IReadOnlyList<string> _fullTransformColumns = [];
 
@@ -285,6 +286,7 @@ public partial class MainForm : Form
         _fullTransformColumns = [];
         _pendingRecords.Clear();
         _grmPersistenceKnown = false;
+        _persistenceNeedsRevalidation = false;
         _hasSimulatedPending = false;
         _gridExecution.Rows.Clear();
         _btnGenerar.Enabled = false;
@@ -415,11 +417,26 @@ public partial class MainForm : Form
             _fullTransformColumns = fullTransform.Columns;
 
             var tipoProceso = TipoProceso(ctx.Report.TargetArea);
-            _grmPersistenceKnown = false;
-            var persistedRecords = await _api.GetPersistenciasAsync(tipoProceso);
-            _grmPersistenceKnown = true;
-            var persistedKeys = GrmKeys(persistedRecords, tipoProceso, _currentReport.Id);
-            ConfirmGrmRows(persistedKeys);
+            var hadKnownPersistence = _grmPersistenceKnown;
+            var usedCachedPersistence = false;
+            HashSet<string> persistedKeys;
+            try
+            {
+                using var persistenceCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                var persistedRecords = await _api.GetPersistenciasAsync(tipoProceso, persistenceCts.Token);
+                _grmPersistenceKnown = true;
+                _persistenceNeedsRevalidation = false;
+                persistedKeys = GrmKeys(persistedRecords, tipoProceso, _currentReport.Id);
+                ConfirmGrmRows(persistedKeys);
+            }
+            catch (Exception grmEx) when (hadKnownPersistence && grmEx is HttpRequestException or OperationCanceledException)
+            {
+                // Under restricted VPN without Internet access, fall back to the persistence snapshot
+                // loaded when the report was opened and require live revalidation before Generar.
+                usedCachedPersistence = true;
+                _persistenceNeedsRevalidation = true;
+                persistedKeys = [];
+            }
 
             // 3. Compare against GRM and against pending rows already in this session.
             var existingKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -472,7 +489,9 @@ public partial class MainForm : Form
                     "Sin Nuevos Registros",
                     MessageBoxButtons.OK,
                     MessageBoxIcon.Information);
-                _lblStatusText.Text = "Todos los lotes obtenidos ya se encuentran cargados.";
+                _lblStatusText.Text = usedCachedPersistence
+                    ? "Todos los lotes obtenidos ya figuraban como cargados (sin acceso a APPS bajo VPN)."
+                    : "Todos los lotes obtenidos ya se encuentran cargados.";
                 return;
             }
 
@@ -499,7 +518,9 @@ public partial class MainForm : Form
             UpdateGenerarButtonState();
             _lblStatusText.Text = _hasSimulatedPending && !_isAdmin
                 ? $"Simulación: {newPendingItems.Count} pendiente(s). Generar está bloqueado para proteger GRM PROD."
-                : $"Actualización completa: {newPendingItems.Count} nuevo(s) registro(s) pendiente(s) listado(s) arriba de la tabla.";
+                : usedCachedPersistence
+                    ? $"Actualización con VPN: {newPendingItems.Count} nuevo(s) pendiente(s) (sin acceso a APPS). Desconecte la VPN antes de pulsar Generar."
+                    : $"Actualización completa: {newPendingItems.Count} nuevo(s) registro(s) pendiente(s) listado(s) arriba de la tabla.";
             _lblStatusPending.Text = $"Pendientes: {_pendingRecords.Count}  |  Cargados: {_gridExecution.Rows.Count - _pendingRecords.Count}";
         }
         catch (Exception ex)
@@ -540,7 +561,59 @@ public partial class MainForm : Form
             return;
         }
 
-        if (TipoProceso(_currentReport.TargetArea) == 2)
+        var tipoProcesoPreCheck = TipoProceso(_currentReport.TargetArea);
+        if (!_isAdmin && _persistenceNeedsRevalidation)
+        {
+            _btnGenerar.Enabled = false;
+            _lblStatusText.Text = "Revalidando persistencia en APPS antes de generar...";
+            Application.DoEvents();
+            try
+            {
+                var freshRecords = await _api.GetPersistenciasAsync(tipoProcesoPreCheck);
+                _grmPersistenceKnown = true;
+                _persistenceNeedsRevalidation = false;
+                ConfirmGrmRows(GrmKeys(freshRecords, tipoProcesoPreCheck, _currentReport.Id));
+                selectedPending = GetCheckedPendingRecords();
+
+                if (selectedPending.Count == 0)
+                {
+                    UpdateGenerarButtonState();
+                    _lblStatusText.Text = "Persistencia revalidada: los lotes seleccionados ya figuraban cargados en APPS.";
+                    MessageBox.Show(
+                        "Todos los lotes seleccionados ya fueron registrados en APPS. No se generó ningún archivo.",
+                        "Sin Pendientes Nuevos",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                    return;
+                }
+            }
+            catch (Exception netEx) when (netEx is HttpRequestException or OperationCanceledException)
+            {
+                UpdateGenerarButtonState();
+                _lblStatusText.Text = "Sin acceso a APPS. Desconecte la VPN y vuelva a pulsar Generar.";
+                MessageBox.Show(
+                    "No se pudo conectar con APPS para confirmar la persistencia antes de generar.\n\n" +
+                    "Si todavía está conectado a la VPN restrictiva, desconéctela y vuelva a pulsar Generar.\n" +
+                    "Los lotes pendientes se mantienen intactos en pantalla.",
+                    "Desconecte la VPN para Generar",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Warning);
+                return;
+            }
+            catch (Exception authEx)
+            {
+                UpdateGenerarButtonState();
+                _lblStatusText.Text = $"Error revalidando persistencia en APPS: {authEx.Message}";
+                MessageBox.Show(
+                    $"No se pudo revalidar la persistencia en APPS:\n{authEx.Message}",
+                    "Error de Revalidación",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+                return;
+            }
+        }
+
+        if (tipoProcesoPreCheck == 2)
         {
             var calibreIssues = CalibreReweighter.FindOutOfToleranceCalibres(
                 selectedPending
@@ -558,6 +631,7 @@ public partial class MainForm : Form
 
                 if (confirm != DialogResult.Yes)
                 {
+                    UpdateGenerarButtonState();
                     _lblStatusText.Text = "Generación cancelada por alerta de calibres. Los registros se mantienen en Pendiente.";
                     return;
                 }

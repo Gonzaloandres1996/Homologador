@@ -112,16 +112,16 @@ public sealed class HomologadorApiClient : IDisposable
         return GrmEquivalenceMapper.WithLookups(context, equivalences);
     }
 
-    public Task<IReadOnlyList<GrmRecepcionRecord>> GetRecepcionPersistenciasAsync() =>
-        GetPersistenciasAsync(1);
+    public Task<IReadOnlyList<GrmRecepcionRecord>> GetRecepcionPersistenciasAsync(CancellationToken ct = default) =>
+        GetPersistenciasAsync(1, ct);
 
-    public async Task<IReadOnlyList<GrmRecepcionRecord>> GetPersistenciasAsync(int tipoProceso)
+    public async Task<IReadOnlyList<GrmRecepcionRecord>> GetPersistenciasAsync(int tipoProceso, CancellationToken ct = default)
     {
         if (tipoProceso is < 1 or > 3) throw new ArgumentOutOfRangeException(nameof(tipoProceso));
         using var request = new HttpRequestMessage(HttpMethod.Get,
             $"api/conversor/persistencias?tipoProceso={tipoProceso}");
-        using var response = await SendAuthenticatedAsync(request, _grmCalidadHttp);
-        var result = await response.Content.ReadFromJsonAsync<GrmRecepcionResponse>()
+        using var response = await SendAuthenticatedAsync(request, _grmCalidadHttp, ct);
+        var result = await response.Content.ReadFromJsonAsync<GrmRecepcionResponse>(cancellationToken: ct)
             ?? throw new InvalidOperationException("GRM devolvió una respuesta vacía.");
         if (result.TipoProceso != tipoProceso || result.Registros is null)
             throw new InvalidOperationException("GRM devolvió persistencias de un proceso inesperado.");
@@ -237,11 +237,11 @@ public sealed class HomologadorApiClient : IDisposable
     }
 
     private async Task<HttpResponseMessage> SendAuthenticatedAsync(
-        HttpRequestMessage request, HttpClient? client = null)
+        HttpRequestMessage request, HttpClient? client = null, CancellationToken ct = default)
     {
-        var token = await _tokens.GetTokenAsync();
+        var token = await _tokens.GetTokenAsync(ct);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        var response = await (client ?? _http).SendAsync(request);
+        var response = await (client ?? _http).SendAsync(request, ct);
         if (response.StatusCode == HttpStatusCode.Unauthorized)
         {
             response.Dispose();
@@ -262,7 +262,7 @@ public sealed class HomologadorApiClient : IDisposable
                 try
                 {
                     using var body = await JsonDocument.ParseAsync(
-                        await response.Content.ReadAsStreamAsync());
+                        await response.Content.ReadAsStreamAsync(ct), cancellationToken: ct);
                     if (body.RootElement.TryGetProperty("message", out var message)
                         && message.ValueKind == JsonValueKind.String)
                         detail = message.GetString();
